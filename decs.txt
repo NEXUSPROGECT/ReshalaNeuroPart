@@ -1,2 +1,0 @@
-This version of the project runs on pix2text and has issues recognizing formulas that use non-standard operation symbols.
-There's also a problem with formula conversion, which is more complex than a + b + c = 0.

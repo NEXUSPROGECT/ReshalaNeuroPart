@@ -1,7 +1,7 @@
 from flask import Flask, request, jsonify
 from model import InferenceModel
-from utils import preprocess_image_bytes, solve_math_from_latex
-
+from preprocessor_image import preprocess_image_bytes
+from math_solver import solve_math_from_latex
 
 app = Flask(__name__)
 model = InferenceModel()
