@@ -18,62 +18,191 @@ GREEK_MAP = {
 
 
 def cleanup_latex(latex: Optional[str]) -> str:
+    """
+    Улучшенная очистка LaTeX от OCR-шума и корректная склейка array-строк.
+    Старательно НЕ удаляет фигурные скобки, важные для макросов типа \sqrt{...}.
+    """
     if not latex:
         return ""
     s = latex.strip()
 
-    # быстрые замены греков
+    # 1) normalize simples (предполагается, что GREEK_MAP определён)
     for k, v in GREEK_MAP.items():
         s = s.replace(k, v)
 
-    # убираем \left \begin{array} ... \end{array} \right. и объединяем строки
+    # 2) remove outer \left...\right and begin/end array markers
     s = re.sub(r"\\left\.?\\begin\{array\}\{[lcr]+\}", "", s)
     s = re.sub(r"\\end\{array\}\\right\.?", "", s)
-    s = s.replace("\\\\", " ")
 
-    # удаляем явный мусор вроде ^{--}, +-.- и т.п.
+    # 3) split rows where OCR used '\\\\' and keep rows list for intelligent join
+    raw_rows = [r.strip() for r in s.split("\\\\") if r.strip()]
+
+    def unwrap_row(r: str) -> str:
+        """
+        Убирает внешние { ... } консервативно.
+        Но: если строка целиком в {..} и внутри есть '=', мы ОБЯЗАТЕЛЬНО unwrap,
+        чтобы последующий split('=',1) не ломал скобки.
+        Если внутри строка — "простая" (буквы/цифры/^_-.), тоже unwrap.
+        Если строка внутри начинается с backslash (макрос), не трогаем.
+        """
+        if not r:
+            return r
+        # если строка окружена одним уровнем фигурных скобок
+        m = re.match(r'^\{(.+)\}$', r)
+        if not m:
+            return r
+        inner = m.group(1).strip()
+        # если это аргумент макроса — не трогаем
+        if inner.startswith("\\"):
+            return r
+        # если внутри есть '=' -> распакуем обязательно (предотвратим разрыв скобок при split)
+        if "=" in inner:
+            return inner
+        # если внутри "простое" содержимое — распакуем
+        if re.fullmatch(r"[A-Za-z0-9 \^\_\-\.\*()]+", inner):
+            return inner
+        # иначе оставляем как есть
+        return r
+
+    rows = [unwrap_row(r) for r in raw_rows]
+
+    if len(rows) > 1:
+        # drop consecutive identical OCR-duplicate rows
+        dedup = []
+        for r in rows:
+            if dedup and r == dedup[-1]:
+                continue
+            dedup.append(r)
+        rows = dedup
+
+        # search for a row containing '='
+        if any('=' in r for r in rows):
+            idx_eq = next(i for i, r in enumerate(rows) if '=' in r)
+            row_eq = rows[idx_eq]
+
+            # ensure braces around the eq-row are unwrapped to avoid broken braces on split
+            if re.match(r'^\{.+\}$', row_eq):
+                row_eq = row_eq[1:-1].strip()
+
+            left_part, right_part = row_eq.split('=', 1)
+            left_part = left_part.strip()
+            right_part = right_part.strip()
+
+            # If left side is empty (e.g. row is "= x"), take previous row as left
+            if not left_part and idx_eq > 0:
+                left_candidate = rows[idx_eq - 1].strip()
+                left_part = left_candidate
+                # remove the used previous row
+                rows.pop(idx_eq - 1)
+                idx_eq -= 1  # shift index since we removed an earlier element
+
+            # If left_part non-empty but previous row looks like a prefix (e.g. "4^2x" then "+5x=0"),
+            # and previous row doesn't contain '=' -> combine them: prev + left_part
+            elif left_part and idx_eq > 0 and '=' not in rows[idx_eq - 1]:
+                prev = rows[idx_eq - 1].strip()
+                # if prev ends with an alnum or ^ ) and left_part doesn't start with operator, it's likely a prefix
+                if re.search(r'[A-Za-z0-9\)\]]$', prev) and not re.match(r'^[\+\-]', left_part):
+                    left_part = prev + left_part
+                    rows.pop(idx_eq - 1)
+                    idx_eq -= 1
+
+            # If right_part empty, try to use next simple row as RHS
+            simple_rhs_pattern = re.compile(r'^[A-Za-z0-9\^\*\(\)\+\-]+$')
+            used_rhs = right_part
+            if (not right_part) and idx_eq + 1 < len(rows) and simple_rhs_pattern.match(rows[idx_eq + 1]):
+                used_rhs = rows[idx_eq + 1].strip()
+                rows.pop(idx_eq + 1)  # remove used RHS
+            # If right_part present but looks incomplete and next row is simple, consider appending it (rare)
+            elif right_part and idx_eq + 1 < len(rows) and simple_rhs_pattern.match(rows[idx_eq + 1]) and not re.search(r'[A-Za-z0-9]$', right_part):
+                used_rhs = right_part + rows[idx_eq + 1].strip()
+                rows.pop(idx_eq + 1)
+
+            # Build s as "left = right" robustly
+            s = f"{left_part} = {used_rhs}".strip()
+
+            # Remove the eq-row itself from rows (it was consumed)
+            rows.pop(idx_eq)
+
+            # Append remaining rows after equation, preserving order
+            if rows:
+                rest = " ".join(rows).strip()
+                if rest:
+                    s = s + " " + rest
+        else:
+            # no '=': conservative join
+            if len(rows) == 2 and re.match(r"^[A-Za-z0-9\^\*\(\)\+\-]+$", rows[1]):
+                s = rows[0] + " " + rows[1]
+            else:
+                s = " = ".join(rows) if len(rows) > 1 else rows[0]
+    else:
+        s = rows[0]
+
+    # 4) repair \sqrt without braces: \sqrt6-x -> \sqrt{6-x} (try to capture sequence containing digits, letters and basic ops)
+    #    but be conservative: only if the following token is a digit/letter or '(' and then optional operators/terms
+    s = re.sub(r"\\sqrt\s*([0-9A-Za-z\(\)][0-9A-Za-z\-\+\*/\(\)]*)", r"\\sqrt{\1}", s)
+
+    # 5) remove spurious tokens like ^{--}, +-.-, -.-, duplicated dots
     s = re.sub(r"\^\{-+\}", "", s)
-    s = s.replace("+-.-", "+").replace("-.-", "-").replace("^{--}", "")
-    s = s.replace("..", ".")
+    s = s.replace("+-.-", "+").replace("-.-", "-").replace("..", ".")
 
-    # убираем лишние пробелы (не трогаем фигурные скобки и ^)
+    # 6) normalize weird dot between number and variable '8.x' -> '8*x'
+    s = re.sub(r"(?<=\d)\.(?=[A-Za-z(])", "*", s)
+
+    # 7) remove leftover outer braces that are *simple* and not arguments of macros
+    #    — только {simple_token}, где внутри нет операторов и нет обратной косой черты
+    #    и перед '{' не стоит \имяМакроса (например \sqrt{...} не трогаем)
+    s = re.sub(r"(?<!\\)\{([A-Za-z0-9 ]+)\}(?!\s*\})", r"\1", s)
+
+    # 8) finally normalize whitespace
     s = re.sub(r"\s+", " ", s).strip()
     return s
 
 def latex_to_sympy_fallback(latex: str) -> str:
-    """Преобразует очищённый LaTeX в 'python-like' выражение для sympy.sympify."""
-    s = latex
+    """
+    Конвертирует упрощённый LaTeX в python/sympy-совместимое выражение.
+    Фокус на корректной обработке sqrt и степеней.
+    """
+    s = latex.strip()
 
-    # 1) Обработка \sqrt{...} -> sqrt(...)
-    # рекурсивно заменяем все \sqrt{...}
-    while True:
-        m = re.search(r"\\\\sqrt\s*\{([^{}]*)\}", s)
-        if not m:
-            break
-        inner = m.group(1)
-        s = s[:m.start()] + f"sqrt({inner})" + s[m.end():]
+    # guard: replace any double separators left from cleanup
+    s = s.replace("||", " ").strip()
 
-    # 2) Удаляем оставшиеся "\" перед функциями/символами (например \times -> times handled earlier)
-    s = s.replace("\\", "")
+    # 0) unwrap unnecessary outer braces around whole expression
+    s = re.sub(r"^\{(.+)\}$", r"\1", s)
 
-    # 3) Конвертация степеней: ^{...} or ^x -> **(...)
-    s = re.sub(r"\^\{([^}]*)\}", r"**(\1)", s)
-    s = re.sub(r"\^([A-Za-z0-9_\\(])", r"**\1", s)
+    # 1) convert \sqrt{...} -> sqrt(...)
+    #    (не рекурсивно; ожидаем, что внутри нет вложенных несбалансированных { })
+    s = re.sub(r"\\sqrt\{([^{}]+)\}", lambda m: f"sqrt({m.group(1)})", s)
 
-    # 4) Явное умножение: 2x -> 2*x, )x -> )*x, x( -> x*(
+    # 1b) convert \sqrt token without braces: \sqrt6 -> sqrt(6)
+    s = re.sub(r"\\sqrt\s*([A-Za-z0-9\(\)])", r"sqrt(\1)", s)
+
+    # 2) replace other LaTeX functions: \sin -> sin, \cos -> cos, \ln -> ln, \frac{a}{b} handled below minimally
+    s = re.sub(r"\\([A-Za-z]+)", r"\1", s)
+
+    # 2.5) simple handling of \frac{a}{b} -> (a)/(b)
+    #      (простая реализация: заменяем \frac{num}{den} на (num)/(den) для простых случаев)
+    s = re.sub(r"frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", s)
+
+    # 3) convert superscripts:
+    s = re.sub(r"\^\{([^}]*)\}", r"**(\1)", s)      # ^{...}
+    s = re.sub(r"\^([A-Za-z0-9(])", r"**\1", s)    # ^x or ^2 or ^(...
+
+    # 4) explicit multiplication:
+    #    between digit and variable or '('
     s = re.sub(r"(?P<num>\d)(?P<var>[A-Za-z(])", r"\g<num>*\g<var>", s)
+    #    between ) and variable or '('
     s = re.sub(r"([A-Za-z0-9\)])\s*\(", r"\1*(", s)
-    # ab -> a*b for consecutive letters (only if both are single-letter variables)
+    #    adjacent letters -> a*b (like "xy" -> "x*y")
     s = re.sub(r"(?<=\b)([A-Za-z])([A-Za-z])(?=\b)", r"\1*\2", s)
 
-    # 5) Remove duplicate stars, spaces cleanup
+    # 5) cleanup duplicate stars/spaces and stray backslashes left
+    s = re.sub(r"\\+", "", s)            # остаточные backslash'и
     s = re.sub(r"\*{2,}", "*", s)
     s = re.sub(r"\s+", " ", s).strip()
+
     return s
-
-
 # --------------------- Detect equation type --------------------------------
-
 def detect_equation_type(cleaned: str) -> str:
     """Возвращает тип уравнения: 'biquadratic','quadratic','irrational','exponential','linear','general'."""
     cs = cleaned.lower()
@@ -96,10 +225,7 @@ def detect_equation_type(cleaned: str) -> str:
     if pow_count == 0 and x_count <= 2:
         return "linear"
     return "general"
-
-
 # --------------------- Helpers for solving ---------------------------------
-
 def format_solution(sol) -> List[str]:
     out = []
     if sol is None:
@@ -121,8 +247,6 @@ def format_solution(sol) -> List[str]:
     out.append(str(sol))
     return out
 
-
-
 def check_domain_for_radical(original_latex: str, candidate) -> bool:
     """Для иррациональных уравнений проверяем ОДЗ: подкоренное выражение >= 0 и проверка в исходном уравнении.
     Возвращает True если корень допустим (прошёл подстановку).
@@ -134,10 +258,7 @@ def check_domain_for_radical(original_latex: str, candidate) -> bool:
         return True
     except Exception:
         return False
-
-
 # --------------------- Core solver ----------------------------------------
-
 def solve_math_from_latex(latex: str) -> Dict[str, Any]:
     """Главная функция. Возвращает словарь с ключами: latex, ok, parsed, solution (list), steps, methods(optional).
     """
@@ -145,6 +266,10 @@ def solve_math_from_latex(latex: str) -> Dict[str, Any]:
     steps: List[str] = []
 
     cleaned = cleanup_latex(latex)
+    # удалить тривиальные дубли вида '... =x x' -> '... = x'
+    cleaned = re.sub(r"(=)\s*([A-Za-z0-9\(\)\+\-]+)\s+\2\b", r"\1 \2", cleaned)
+    # удалить повторы трех подряд 'a a a' -> 'a'
+    cleaned = re.sub(r"\b([A-Za-z0-9\(\)]+)(?:\s+\1){1,}\b", r"\1", cleaned)
     steps.append(f"Очищенный LaTeX: {cleaned}")
 
     # Попытка распарсить как уравнение (с '=') или выражение
@@ -396,8 +521,6 @@ def solve_math_from_latex(latex: str) -> Dict[str, Any]:
     res["steps"] = steps
     return res
 
-
-# --------------------- Quick tests (run as script) -------------------------
 if __name__ == "__main__":
     tests = [
         "-4x^4+16x^2=0",
