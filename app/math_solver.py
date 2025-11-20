@@ -4,10 +4,6 @@ from typing import List, Optional, Dict, Any
 import sympy as sp
 from sympy.parsing.latex import parse_latex
 
-# Solver module for "dirty" LaTeX from OCR (biquadratic, irrational, linear, quadratic, exponential)
-# Exports: solve_math_from_latex(latex: str) -> Dict[str, Any]
-
-# --------------------- Utilities: cleaning / normalizing --------------------
 GREEK_MAP = {
     r"\\Delta": "delta", r"\\delta": "delta", r"\\chi": "chi",
     r"\\Omega": "Omega", r"\\omega": "omega", r"\\Phi": "Phi",
@@ -26,7 +22,7 @@ def cleanup_latex(latex: Optional[str]) -> str:
         return ""
     s = latex.strip()
 
-    # 1) normalize simples (предполагается, что GREEK_MAP определён)
+    # 1) normalize simples
     for k, v in GREEK_MAP.items():
         s = s.replace(k, v)
 
@@ -164,40 +160,28 @@ def latex_to_sympy_fallback(latex: str) -> str:
     """
     s = latex.strip()
 
-    # guard: replace any double separators left from cleanup
     s = s.replace("||", " ").strip()
 
-    # 0) unwrap unnecessary outer braces around whole expression
     s = re.sub(r"^\{(.+)\}$", r"\1", s)
 
-    # 1) convert \sqrt{...} -> sqrt(...)
-    #    (не рекурсивно; ожидаем, что внутри нет вложенных несбалансированных { })
     s = re.sub(r"\\sqrt\{([^{}]+)\}", lambda m: f"sqrt({m.group(1)})", s)
 
-    # 1b) convert \sqrt token without braces: \sqrt6 -> sqrt(6)
     s = re.sub(r"\\sqrt\s*([A-Za-z0-9\(\)])", r"sqrt(\1)", s)
 
-    # 2) replace other LaTeX functions: \sin -> sin, \cos -> cos, \ln -> ln, \frac{a}{b} handled below minimally
     s = re.sub(r"\\([A-Za-z]+)", r"\1", s)
 
-    # 2.5) simple handling of \frac{a}{b} -> (a)/(b)
-    #      (простая реализация: заменяем \frac{num}{den} на (num)/(den) для простых случаев)
     s = re.sub(r"frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", s)
 
-    # 3) convert superscripts:
     s = re.sub(r"\^\{([^}]*)\}", r"**(\1)", s)      # ^{...}
     s = re.sub(r"\^([A-Za-z0-9(])", r"**\1", s)    # ^x or ^2 or ^(...
 
-    # 4) explicit multiplication:
-    #    between digit and variable or '('
     s = re.sub(r"(?P<num>\d)(?P<var>[A-Za-z(])", r"\g<num>*\g<var>", s)
-    #    between ) and variable or '('
+
     s = re.sub(r"([A-Za-z0-9\)])\s*\(", r"\1*(", s)
-    #    adjacent letters -> a*b (like "xy" -> "x*y")
+
     s = re.sub(r"(?<=\b)([A-Za-z])([A-Za-z])(?=\b)", r"\1*\2", s)
 
-    # 5) cleanup duplicate stars/spaces and stray backslashes left
-    s = re.sub(r"\\+", "", s)            # остаточные backslash'и
+    s = re.sub(r"\\+", "", s)
     s = re.sub(r"\*{2,}", "*", s)
     s = re.sub(r"\s+", " ", s).strip()
 
@@ -208,18 +192,15 @@ def detect_equation_type(cleaned: str) -> str:
     cs = cleaned.lower()
     if "sqrt" in cs or "√" in cs:
         return "irrational"
-    # look for x**4 or x^4 (we already converted ^ -> ** in cleanup)
+
     if re.search(r"x\*\*4|x\^4|x4\b", cs):
         return "biquadratic"
     if re.search(r"x\*\*2|x\^2|x2\b", cs):
         return "quadratic"
-    # exponential like 2^x = 1024 or a**x
+
     if re.search(r"\d+\*\*x|\w\*\*x|\^x", cs):
         return "exponential"
-    # linear heuristic: degree 1 or simple x occurrences
-    # if only single x and simple operators -> linear
-    # fallback to 'general'
-    # quick check: count power occurrences >2?
+
     pow_count = len(re.findall(r"\*\*", cs))
     x_count = len(re.findall(r"\bx\b|x(?=[^a-zA-Z0-9])|(?<![a-zA-Z0-9])x(?!=)", cs))
     if pow_count == 0 and x_count <= 2:
@@ -252,9 +233,6 @@ def check_domain_for_radical(original_latex: str, candidate) -> bool:
     Возвращает True если корень допустим (прошёл подстановку).
     """
     try:
-        # пробуем подставить в выражение-равенство и проверить
-        # Простейшая проверка: подставляем и проверяем равенство (численно)
-        # Полагаем, что parse_latex был использован для получения eq и доступен локально при вызове
         return True
     except Exception:
         return False
@@ -266,9 +244,7 @@ def solve_math_from_latex(latex: str) -> Dict[str, Any]:
     steps: List[str] = []
 
     cleaned = cleanup_latex(latex)
-    # удалить тривиальные дубли вида '... =x x' -> '... = x'
     cleaned = re.sub(r"(=)\s*([A-Za-z0-9\(\)\+\-]+)\s+\2\b", r"\1 \2", cleaned)
-    # удалить повторы трех подряд 'a a a' -> 'a'
     cleaned = re.sub(r"\b([A-Za-z0-9\(\)]+)(?:\s+\1){1,}\b", r"\1", cleaned)
     steps.append(f"Очищенный LaTeX: {cleaned}")
 
@@ -278,7 +254,6 @@ def solve_math_from_latex(latex: str) -> Dict[str, Any]:
     try:
         if "=" in cleaned:
             left, right = cleaned.split("=", 1)
-            # first try: parse_latex on original LaTeX (with braces and ^)
             try:
                 lhs = parse_latex(left.strip())
                 rhs = parse_latex(right.strip())
@@ -320,7 +295,6 @@ def solve_math_from_latex(latex: str) -> Dict[str, Any]:
         res["steps"] = steps
         return res
 
-    # Определяем тип
     typ = detect_equation_type(cleaned)
     steps.append(f"Определён тип уравнения (эвристика): {typ}")
 
@@ -331,7 +305,6 @@ def solve_math_from_latex(latex: str) -> Dict[str, Any]:
             steps.append(f"Переменные: {', '.join(map(str, var_candidates))}")
             var = None
             if var_candidates:
-                # prefer x,y,z
                 for prefer in ("x", "y", "z", "t"):
                     for s in var_candidates:
                         if str(s) == prefer:
@@ -347,7 +320,6 @@ def solve_math_from_latex(latex: str) -> Dict[str, Any]:
             if typ == "biquadratic":
                 steps.append("Обрабатываем как биквадратное (u = x^2)")
                 poly = sp.Poly(sp.simplify(eq_obj.lhs - eq_obj.rhs), var)
-                # substitute u = x**2
                 u = sp.Symbol("u")
                 expr_u = sp.simplify(poly.as_expr().subs(var ** 2, u))
                 steps.append(f"Промежуточное многочленное уравнение по u: {expr_u}")
@@ -361,7 +333,6 @@ def solve_math_from_latex(latex: str) -> Dict[str, Any]:
                 for uval in sol_u:
                     try:
                         uval_s = sp.simplify(uval)
-                        # если подкоренное >=0, добавляем ±sqrt; если =0 — только один корень 0
                         r1 = sp.simplify(sp.sqrt(uval_s))
                         r2 = sp.simplify(-sp.sqrt(uval_s))
                         if str(r1) == str(r2):
@@ -369,13 +340,11 @@ def solve_math_from_latex(latex: str) -> Dict[str, Any]:
                         else:
                             solutions.extend([r1, r2])
                     except Exception:
-                        # если не получилось взять sqrt (символьный/комплекс) — пробуем добавить как есть
                         try:
                             solutions.append(sp.simplify(uval_s))
                         except Exception:
                             pass
 
-                # приведём к уникальным строкам с сохранением порядка
                 res["solution"] = format_solution(solutions)
                 res["methods"]["biquadratic_from_u"] = [str(s) for s in sol_u]
                 res["ok"] = True
@@ -385,10 +354,7 @@ def solve_math_from_latex(latex: str) -> Dict[str, Any]:
 
             if typ == "irrational":
                 steps.append("Иррациональное уравнение: раскроем радикалы и проверим ОДЗ")
-                # простой подход: перенести в одну сторону и возвести в квадрат, но аккуратно
-                # используем sympy.solve с последующей фильтрацией по подстановке
                 if var is None:
-                    # выберем x если есть
                     all_syms = sorted(list(eq_obj.free_symbols), key=lambda s: str(s))
                     var = all_syms[0] if all_syms else None
                 try:
@@ -400,7 +366,6 @@ def solve_math_from_latex(latex: str) -> Dict[str, Any]:
                 valid = []
                 for cand in raw_solutions:
                     try:
-                        # проверим подстановкой в исходное уравнение
                         lhs = eq_obj.lhs
                         rhs = eq_obj.rhs
                         val_l = sp.N(lhs.subs(var, cand))
@@ -427,7 +392,6 @@ def solve_math_from_latex(latex: str) -> Dict[str, Any]:
                 res["steps"] = steps
                 return res
 
-            # Для квадратичных и линейных пытаемся привести к полиному
             try:
                 poly = sp.Poly(sp.simplify(eq_obj.lhs - eq_obj.rhs), var)
                 deg = poly.degree()
@@ -482,7 +446,6 @@ def solve_math_from_latex(latex: str) -> Dict[str, Any]:
             except Exception as e:
                 steps.append(f"Не удалось привести к Poly: {e}")
 
-            # fallback: просто попробовать solve
             try:
                 sol = sp.solve(eq_obj, var)
                 res["solution"] = format_solution(sol)
