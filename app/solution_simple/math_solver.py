@@ -12,7 +12,6 @@ GREEK_MAP = {
     r"\\beta": "beta", r"\\mu": "mu", r"\\nu": "nu", r"\\pi": "pi",
 }
 
-
 def cleanup_latex(latex: Optional[str]) -> str:
     """
     Улучшенная очистка LaTeX от OCR-шума и корректная склейка array-строк.
@@ -191,20 +190,20 @@ def detect_equation_type(cleaned: str) -> str:
     """Возвращает тип уравнения: 'biquadratic','quadratic','irrational','exponential','linear','general'."""
     cs = cleaned.lower()
     if "sqrt" in cs or "√" in cs:
-        return "irrational"
+        return "иррациональное"
 
     if re.search(r"x\*\*4|x\^4|x4\b", cs):
-        return "biquadratic"
+        return "биквадратное"
     if re.search(r"x\*\*2|x\^2|x2\b", cs):
-        return "quadratic"
+        return "квадратное"
 
     if re.search(r"\d+\*\*x|\w\*\*x|\^x", cs):
-        return "exponential"
+        return "экспоненциальное"
 
     pow_count = len(re.findall(r"\*\*", cs))
     x_count = len(re.findall(r"\bx\b|x(?=[^a-zA-Z0-9])|(?<![a-zA-Z0-9])x(?!=)", cs))
     if pow_count == 0 and x_count <= 2:
-        return "linear"
+        return "линейное"
     return "general"
 # --------------------- Helpers for solving ---------------------------------
 def format_solution(sol) -> List[str]:
@@ -236,17 +235,81 @@ def check_domain_for_radical(original_latex: str, candidate) -> bool:
         return True
     except Exception:
         return False
-# --------------------- Core solver ----------------------------------------
-def solve_math_from_latex(latex: str) -> Dict[str, Any]:
-    """Главная функция. Возвращает словарь с ключами: latex, ok, parsed, solution (list), steps, methods(optional).
-    """
-    res: Dict[str, Any] = {"latex": latex, "ok": False, "parsed": None, "solution": [], "steps": [], "methods": {}}
-    steps: List[str] = []
 
+def solution_to_latex(solutions: list) -> list[str]:
+    """
+    Преобразует список sympy-объектов или строк в список LaTeX-строк
+    """
+    latex_list = []
+    for sol in solutions:
+        if isinstance(sol, str):
+            try:
+                # пытаемся распарсить строку в sympy, чтобы получить LaTeX
+                sol_expr = sp.sympify(sol)
+                latex_list.append(sp.latex(sol_expr))
+            except Exception:
+                latex_list.append(sol)  # оставляем как есть
+        else:
+            # sympy-объект
+            latex_list.append(sp.latex(sol))
+    return latex_list
+
+# --------------------- Core solver ----------------------------------------
+
+def solve_math_from_latex(latex: str) -> Dict[str, Any]:
+    """
+    Главная функция. Возвращает словарь с ключами:
+    latex, ok, parsed, solution (list), steps (list of {"text","latex"}), methods(optional).
+    """
+
+    res: Dict[str, Any] = {
+        "latex": latex,
+        "ok": False,
+        "parsed": None,
+        "solution": [],
+        "steps": [],
+        "methods": {}
+    }
+
+    # Внутренний журнал — список словарей {"text": str, "latex": Optional[str]}
+    steps: List[Dict[str, str]] = []
+
+    def latex_str(obj) -> str:
+        """
+        Гарантированно возвращает строку LaTeX для KaTeX
+        """
+        if obj is None:
+            return ""
+        if isinstance(obj, str):
+            return obj
+        try:
+            return sp.latex(obj)
+        except Exception:
+            return ""
+
+    def add_step(text: str, latex_obj=None):
+        """Добавляет шаг в журнал. latex_expr может быть sympy-объектом или строкой."""
+        steps.append({
+            "text": text,
+            "latex": latex_str(latex_obj)
+        })
+
+    def to_latex(obj) -> Optional[str]:
+        """Пытаемся получить latex-представление для sympy-объекта, иначе str."""
+        try:
+            return sp.latex(obj)
+        except Exception:
+            try:
+                return str(obj)
+            except Exception:
+                return None
+
+    # begin processing
     cleaned = cleanup_latex(latex)
+    # несколько простых "очисток"
     cleaned = re.sub(r"(=)\s*([A-Za-z0-9\(\)\+\-]+)\s+\2\b", r"\1 \2", cleaned)
     cleaned = re.sub(r"\b([A-Za-z0-9\(\)]+)(?:\s+\1){1,}\b", r"\1", cleaned)
-    steps.append(f"Очищенный LaTeX: {cleaned}")
+    add_step("Очищенный LaTeX", cleaned)
 
     # Попытка распарсить как уравнение (с '=') или выражение
     expr = None
@@ -259,9 +322,9 @@ def solve_math_from_latex(latex: str) -> Dict[str, Any]:
                 rhs = parse_latex(right.strip())
                 eq_obj = sp.Eq(lhs, rhs)
                 res["parsed"] = str(eq_obj)
+                add_step("Распознано как уравнение (parse_latex)", eq_obj)
             except Exception as e_parse:
-                # fallback: prepare python-like string and sympify
-                steps.append(f"parse_latex failed ({e_parse}), пытаемся sympify-fallback")
+                add_step(f"parse_latex failed ({e_parse}), пытаемся sympify-fallback", None)
                 try:
                     left_fb = latex_to_sympy_fallback(left.strip())
                     right_fb = latex_to_sympy_fallback(right.strip())
@@ -269,9 +332,9 @@ def solve_math_from_latex(latex: str) -> Dict[str, Any]:
                     rhs = sp.sympify(right_fb)
                     eq_obj = sp.Eq(lhs, rhs)
                     res["parsed"] = str(eq_obj)
-                    steps.append(f"Fallback parsed: {left_fb} = {right_fb}")
+                    add_step("Fallback parsed (sympify)", eq_obj)
                 except Exception as e_fb:
-                    steps.append(f"Fallback sympify тоже упал: {e_fb}")
+                    add_step(f"Fallback sympify тоже упал: {e_fb}", None)
                     res["steps"] = steps
                     return res
         else:
@@ -279,30 +342,32 @@ def solve_math_from_latex(latex: str) -> Dict[str, Any]:
             try:
                 expr = parse_latex(cleaned)
                 res["parsed"] = str(expr)
+                add_step("Распознано как выражение (parse_latex)", expr)
             except Exception as e_parse:
-                steps.append(f"parse_latex failed for expression ({e_parse}), trying sympify-fallback")
+                add_step(f"parse_latex failed for expression ({e_parse}), trying sympify-fallback", None)
                 try:
                     fb = latex_to_sympy_fallback(cleaned)
                     expr = sp.sympify(fb)
                     res["parsed"] = str(expr)
-                    steps.append(f"Fallback expression: {fb}")
+                    add_step("Fallback expression (sympify)", expr)
                 except Exception as e_fb:
-                    steps.append(f"Failed to parse expression even with fallback: {e_fb}")
+                    add_step(f"Failed to parse expression even with fallback: {e_fb}", None)
                     res["steps"] = steps
                     return res
     except Exception as e:
-        steps.append(f"Не удалось распарсить: {e}")
+        add_step(f"Не удалось распарсить: {e}", None)
         res["steps"] = steps
         return res
 
     typ = detect_equation_type(cleaned)
-    steps.append(f"Определён тип уравнения (эвристика): {typ}")
+    add_step(f"Определён тип уравнения: {typ}", None)
 
     try:
         if eq_obj is not None:
             # Это уравнение — решаем
             var_candidates = sorted(list(eq_obj.free_symbols), key=lambda s: str(s))
-            steps.append(f"Переменные: {', '.join(map(str, var_candidates))}")
+            add_step("Переменные", ", ".join(map(str, var_candidates)) if var_candidates else None)
+
             var = None
             if var_candidates:
                 for prefer in ("x", "y", "z", "t"):
@@ -314,20 +379,27 @@ def solve_math_from_latex(latex: str) -> Dict[str, Any]:
                         break
                 if var is None:
                     var = var_candidates[0]
-            # если не нашли переменную — оставляем None
 
             # Обработка по типу
-            if typ == "biquadratic":
-                steps.append("Обрабатываем как биквадратное (u = x^2)")
-                poly = sp.Poly(sp.simplify(eq_obj.lhs - eq_obj.rhs), var)
+            if typ == "биквадратное":
+                add_step("Переход к замене переменной", "u = x^2")
+                try:
+                    poly = sp.Poly(sp.simplify(eq_obj.lhs - eq_obj.rhs), var)
+                except Exception:
+                    add_step("Не удалось привести разность к Poly", None)
+                    res["steps"] = steps
+                    return res
+
                 u = sp.Symbol("u")
+                # заменяем x^2 на u в выражении многочлена
                 expr_u = sp.simplify(poly.as_expr().subs(var ** 2, u))
-                steps.append(f"Промежуточное многочленное уравнение по u: {expr_u}")
+                add_step("Получаем квадратное уравнение", expr_u)
+
                 try:
                     sol_u = sp.solve(sp.Eq(expr_u, 0), u)
                 except Exception:
                     sol_u = []
-                steps.append(f"Корни по u: {sol_u}")
+                add_step("Найдены корни по u", ", ".join([str(s) for s in sol_u]) if sol_u else None,)
 
                 solutions = []
                 for uval in sol_u:
@@ -345,24 +417,26 @@ def solve_math_from_latex(latex: str) -> Dict[str, Any]:
                         except Exception:
                             pass
 
-                res["solution"] = format_solution(solutions)
+                # форматируем итоговое решение в текст и latex
+                res["solution"] = solution_to_latex(format_solution(solutions))
                 res["methods"]["biquadratic_from_u"] = [str(s) for s in sol_u]
                 res["ok"] = True
-                steps.append(f"Найденные решения (биквадратное): {res['solution']}")
+                add_step("Найденные решения (биквадратное)", solutions)
                 res["steps"] = steps
                 return res
 
-            if typ == "irrational":
-                steps.append("Иррациональное уравнение: раскроем радикалы и проверим ОДЗ")
+            if typ == "иррациональное":
+                add_step("Иррациональное уравнение: раскроем радикалы и проверим ОДЗ", None)
                 if var is None:
                     all_syms = sorted(list(eq_obj.free_symbols), key=lambda s: str(s))
                     var = all_syms[0] if all_syms else None
                 try:
                     raw_solutions = sp.solve(eq_obj, var)
-                    steps.append(f"sp.solve вернул: {raw_solutions}")
+                    add_step("sp.solve вернул", raw_solutions)
                 except Exception as e:
-                    steps.append(f"sp.solve упал: {e}")
+                    add_step(f"sp.solve упал: {e}", None)
                     raw_solutions = []
+
                 valid = []
                 for cand in raw_solutions:
                     try:
@@ -374,128 +448,113 @@ def solve_math_from_latex(latex: str) -> Dict[str, Any]:
                             valid.append(cand)
                     except Exception:
                         pass
-                res["solution"] = format_solution(valid if valid else raw_solutions)
+
+                res["solution"] =  solution_to_latex(format_solution(valid if valid else raw_solutions))
                 res["ok"] = True
-                steps.append(f"Допустимые решения после проверки ОДЗ: {res['solution']}")
+                add_step("Допустимые решения после проверки ОДЗ", valid if valid else raw_solutions)
                 res["steps"] = steps
                 return res
 
-            if typ == "exponential":
-                steps.append("Показательное уравнение: пытаемся применить логарифм/solve")
+            if typ == "экспоненциальное":
+                add_step("Показательное уравнение: пытаемся применить логарифм/solve", None)
                 try:
                     raw = sp.solve(eq_obj, var)
-                    res["solution"] = format_solution(raw)
+                    res["solution"] =  solution_to_latex(format_solution(raw))
                     res["ok"] = True
+                    add_step("Решение показательного уравнения", raw)
                 except Exception as e:
-                    steps.append(f"Не удалось решить экспонентное: {e}")
+                    add_step(f"Не удалось решить экспонентное: {e}", None)
                     res["ok"] = False
                 res["steps"] = steps
                 return res
 
+            # Попытка свести к Poly по найденной переменной
             try:
                 poly = sp.Poly(sp.simplify(eq_obj.lhs - eq_obj.rhs), var)
                 deg = poly.degree()
                 coeffs = poly.all_coeffs()
-                steps.append(f"Многочлен по {var}: степень={deg}, коэффициенты={coeffs}")
+                add_step(f"Многочлен по {var}: степень={deg}, коэффициенты={coeffs}", None)
                 if deg == 1:
                     sol = sp.solve(eq_obj, var)
-                    res["solution"] = format_solution(sol)
+                    res["solution"] =  solution_to_latex(format_solution(sol))
                     res["ok"] = True
-                    steps.append(f"Линейное решение: {res['solution']}")
+                    add_step("Линейное решение", sol)
                     res["steps"] = steps
                     return res
                 if deg == 2:
-                    # предоставляем несколько методов: дискриминант, Vieta, numeric
                     a, b, c = coeffs
                     delta = sp.simplify(b**2 - 4*a*c)
-                    steps.append(f"Дискриминант Δ = {delta}")
+                    add_step("Дискриминант", delta)
                     x1 = sp.simplify((-b + sp.sqrt(delta)) / (2*a))
                     x2 = sp.simplify((-b - sp.sqrt(delta)) / (2*a))
                     res["methods"]["discriminant"] = str(delta)
                     res["methods"]["quadratic_formula"] = [str(x1), str(x2)]
-                        # Vieta
                     try:
                         sum_r = sp.simplify(-b / a)
                         prod_r = sp.simplify(c / a)
                         res["methods"]["vieta"] = {"sum": str(sum_r), "product": str(prod_r)}
-                        steps.append(f"Вьетa: сумма={sum_r}, произведение={prod_r}")
+                        add_step("Вьетa: сумма и произведение корней", sp.Matrix([sum_r, prod_r]))
                     except Exception:
                         pass
-                    # numeric roots fallback
                     try:
                         nrs = [str(r) for r in sp.nroots(poly)]
                         res["methods"]["numeric_roots"] = nrs
                     except Exception:
                         pass
-                    # final solution prefer numeric if numeric, otherwise quadratic formula
+
                     if res["methods"].get("numeric_roots"):
                         res["solution"] = res["methods"]["numeric_roots"]
                     else:
                         res["solution"] = [str(x1), str(x2)]
                     res["ok"] = True
-                    steps.append(f"Корни квадратного: {res['solution']}")
+                    add_step("Корни квадратного уравнения", res["solution"])
                     res["steps"] = steps
                     return res
-                # deg > 2 — использовать solve
+
+                # deg > 2
                 sol = sp.solve(eq_obj, var)
-                res["solution"] = format_solution(sol)
+                res["solution"] =  solution_to_latex(format_solution(sol))
                 res["ok"] = True
-                steps.append(f"Решение общ. полинома: {res['solution']}")
+                add_step("Решение общ. полинома", sol)
                 res["steps"] = steps
                 return res
             except Exception as e:
-                steps.append(f"Не удалось привести к Poly: {e}")
+                add_step(f"Не удалось привести к Poly: {e}", None)
 
+            # fallback: просто solve
             try:
                 sol = sp.solve(eq_obj, var)
-                res["solution"] = format_solution(sol)
+                res["solution"] =  solution_to_latex(format_solution(sol))
                 res["ok"] = True
-                steps.append(f"Решение (fallback solve): {res['solution']}")
+                add_step("Решение (fallback solve)", sol)
             except Exception as e:
-                steps.append(f"solve fallback failed: {e}")
+                add_step(f"solve fallback failed: {e}", None)
                 res["ok"] = False
             res["steps"] = steps
             return res
 
         # Если это не уравнение, а выражение (expr)
         if expr is not None:
-            # если численное — вычислить
             if not expr.free_symbols:
                 val = expr.evalf()
                 res["solution"] = [str(val)]
-                steps.append(f"Численное выражение = {val}")
+                add_step("Численное выражение", val)
                 res["ok"] = True
                 res["steps"] = steps
                 return res
             else:
                 simplified = sp.simplify(expr)
                 res["solution"] = [str(simplified)]
-                steps.append(f"Упрощённое выражение = {simplified}")
+                add_step("Упрощённое выражение", simplified)
                 res["ok"] = True
                 res["steps"] = steps
                 return res
 
     except Exception as e:
-        steps.append(f"Ошибка при решении: {e}")
+        add_step(f"Ошибка при решении: {e}", None)
         res["steps"] = steps
         res["ok"] = False
         return res
 
     res["steps"] = steps
     return res
-
-if __name__ == "__main__":
-    tests = [
-        "-4x^4+16x^2=0",
-        "\\sqrt{3x-1}=2",
-        "\\sqrt{5x-1}=\\sqrt{3x+19}",
-        "4x-7=2x",
-        "2^x=1024",
-        "ax^2+bx+c=0",
-    ]
-    for t in tests:
-        out = solve_math_from_latex(t)
-        print("===", t)
-        for k, v in out.items():
-            print(k, ":", v)
-        print()
